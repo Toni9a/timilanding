@@ -1,6 +1,5 @@
 'use client';
 
-import { Analytics } from "@vercel/analytics/next"
 import { useEffect, useState } from 'react';
 import Hero from '../components/Hero';
 import SocialMediaIcons from '../components/SocialMediaIcons';
@@ -148,7 +147,6 @@ const scrollToSection = (sectionId: string) => {
 
   return (
     <div>
-      <Analytics/>
       {/* Hero Section - Fixed Background */}
       <Hero />
       
