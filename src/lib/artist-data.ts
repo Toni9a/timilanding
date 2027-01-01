@@ -2,6 +2,7 @@
 // Pulls from the same Railway performances API the client-side explore page uses.
 
 import { slugify } from './slugify';
+import { splitArtistCredit } from './artist-credits';
 export { slugify };
 
 export interface PerformanceLite {
@@ -42,9 +43,7 @@ export async function getAllArtists(): Promise<ArtistEntry[]> {
 
   for (const p of performances) {
     if (!p.artistName) continue;
-    for (const raw of p.artistName.split(',')) {
-      const name = raw.trim();
-      if (!name) continue;
+    for (const name of splitArtistCredit(p.artistName)) {
       const slug = slugify(name);
       if (!slug) continue;
       if (!counts.has(slug)) counts.set(slug, new Map());
@@ -74,14 +73,13 @@ export async function getArtistBySlug(slug: string): Promise<{
 } | null> {
   const performances = await fetchAllPerformances();
   const matches = performances.filter(p =>
-    p.artistName?.split(',').some(name => slugify(name.trim()) === slug)
+    splitArtistCredit(p.artistName).some(name => slugify(name) === slug)
   );
   if (matches.length === 0) return null;
 
   const nameCounts = new Map<string, number>();
   for (const p of matches) {
-    for (const raw of p.artistName.split(',')) {
-      const name = raw.trim();
+    for (const name of splitArtistCredit(p.artistName)) {
       if (slugify(name) === slug) {
         nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
       }

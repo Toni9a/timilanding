@@ -6,6 +6,7 @@ import Link from 'next/link';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Play, Pause, SkipBack, SkipForward } from 'lucide-react';
 import SocialMediaIcons from '../../components/SocialMediaIcons';
+import { splitArtistCredit } from '../../lib/artist-credits';
 import { SPOTIFY_CONFIG } from '../../lib/spotify-config';
 import { slugify } from '../../lib/slugify';
 import UnifiedMenu from '../../components/UnifiedMenu';
@@ -406,7 +407,7 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
       } catch (error) {
         console.error('Failed to sort by album order:', error);
       }
-      await fetchAlbumCover(albumSongs[0].albumName, albumSongs[0].artistName.split(',')[0].trim());
+      await fetchAlbumCover(albumSongs[0].albumName, splitArtistCredit(albumSongs[0].artistName)[0] ?? '');
     } else {
       const songGroups = new Map<string, Performance[]>();
       processed.forEach(perf => {
@@ -841,7 +842,7 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
                     </div>
                     <div style={{ color: 'rgba(255, 255, 255, 0.65)', fontSize: '14px' }}>
                       <Link
-                        href={`/explore/artist/${slugify(result.artistName.split(',')[0].trim())}`}
+                        href={`/explore/artist/${slugify(splitArtistCredit(result.artistName)[0] ?? '')}`}
                         onClick={(e) => e.stopPropagation()}
                         style={{ color: 'inherit', textDecoration: 'none' }}
                         onMouseEnter={(e) => { e.currentTarget.style.textDecoration = 'underline'; }}
