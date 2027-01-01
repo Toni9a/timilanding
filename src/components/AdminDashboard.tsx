@@ -41,6 +41,18 @@ interface RowData {
   genreSource?: string; // set when genres came from past entries instead of Spotify
   uuid: string;
   status: 'pending' | 'success' | 'error';
+  matches?: SearchResult[]; // this row's Spotify results, so Next works per row
+  matchIndex?: number;
+  fetchNote?: string; // progress or problem shown under the song name
+}
+
+interface SongGroup {
+  videoNumber: string;
+  tikTokVideoLink: string;
+  videoLength: string;
+  yesOrNo: string;
+  artist: string;
+  songs: string;
 }
 
 interface PastPerformance {
@@ -55,15 +67,65 @@ const normalise = (s: string | null | undefined) => (s || '').toLowerCase().repl
 const splitArtists = (s: string | null | undefined) =>
   (s || '').split(/,|&|\bfeat\.?\b|\bft\.?\b|\bx\b/i).map(normalise).filter(Boolean);
 
+const artistNames = (track: SearchResult) => track.artists.map(a => a.name).join(', ');
+
+// One song per line, or commas when everything is on a single line.
+// Using lines leaves commas alone, for titles that contain one.
+function parseSongList(text: string): string[] {
+  const lines = text.split('\n').map(s => s.trim()).filter(Boolean);
+  return lines.length === 1 ? lines[0].split(',').map(s => s.trim()).filter(Boolean) : lines;
+}
+
+// Loose on purpose: "feather" matches "Feather (feat. ...)", but a different song doesn't.
+function titleLooksRight(typed: string, found: string): boolean {
+  const a = normalise(typed);
+  const b = normalise(found);
+  if (!a || !b) return typed.trim().toLowerCase() === found.trim().toLowerCase();
+  return a.includes(b) || b.includes(a);
+}
+
+const groupFieldStyle = {
+  width: '100%',
+  boxSizing: 'border-box',
+  padding: '8px',
+  border: '1px solid #ddd',
+  borderRadius: '4px',
+  background: 'white',
+  color: '#2c3e50'
+} as const;
+const groupLabelStyle = {
+  display: 'block',
+  fontSize: '13px',
+  fontWeight: 600,
+  color: '#2c3e50'
+} as const;
+
+// What Spotify actually matched, so a wrong song stands out while checking the rows
+function MatchNote({ row }: { row: RowData }) {
+  const base = { width: '150px', marginTop: '4px', fontSize: '11px', lineHeight: 1.35 };
+  if (row.fetchNote) {
+    return <div style={{ ...base, color: row.status === 'error' ? '#c0392b' : '#5a6473' }}>{row.fetchNote}</div>;
+  }
+  const index = row.matchIndex || 0;
+  const track = row.matches?.[index];
+  if (!track) return null;
+  const ok = titleLooksRight(row.songName, track.name);
+  return (
+    <div style={{ ...base, color: ok ? '#1e7e34' : '#a35200', fontWeight: ok ? 400 : 600 }}>
+      {ok ? '✓' : '⚠ Check:'} {track.name} ({index + 1} of {row.matches!.length})
+    </div>
+  );
+}
+
 export function AdminDashboard({ onLogout }: AdminDashboardProps) {
   const [recentEntries, setRecentEntries] = useState<Performance[]>([]);
   const [stats, setStats] = useState({ total: 0, today: 0 });
   const [loading, setLoading] = useState(true);
   const [rows, setRows] = useState<RowData[]>([createEmptyRow()]);
-  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
-  const [currentResultIndex, setCurrentResultIndex] = useState(0);
   const [processing, setProcessing] = useState(false);
-  const pastPerformances = useRef<PastPerformance[] | null>(null);
+  const [group, setGroup] = useState<SongGroup | null>(null); // null = panel closed
+  const [groupProgress, setGroupProgress] = useState<{ done: number; total: number } | null>(null);
+  const pastPerformances = useRef<Promise<PastPerformance[]> | null>(null);
 
   function createEmptyRow(): RowData {
     return {
@@ -160,6 +222,18 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
     return uuid.toUpperCase();
   }
 
+  async function fetchVideoLength(tikTokUrl: string): Promise<string | null> {
+    const response = await fetch('/api/admin/extract-upload-date', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tikTokUrl })
+    });
+    if (!response.ok) throw new Error('Failed to get video duration');
+    const total = parseInt((await response.json()).duration);
+    if (!total) return null;
+    return `${Math.floor(total / 60)}:${(total % 60).toString().padStart(2, '0')}`;
+  }
+
   // Auto-populate video length from TikTok URL
   async function populateVideoLength(rowId: string, tikTokUrl: string) {
     if (!tikTokUrl.trim()) {
@@ -170,26 +244,8 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
     try {
       setProcessing(true);
       
-      const response = await fetch('/api/admin/extract-upload-date', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tikTokUrl })
-      });
-
-      if (response.ok) {
-        const result = await response.json();
-        if (result.duration) {
-          // Convert seconds to MM:SS format
-          const minutes = Math.floor(parseInt(result.duration) / 60);
-          const seconds = parseInt(result.duration) % 60;
-          const formattedLength = `${minutes}:${seconds.toString().padStart(2, '0')}`;
-          
-          updateRowField(rowId, 'videoLength', formattedLength);
-          console.log('Video length populated:', formattedLength);
-        }
-      } else {
-        alert('Failed to get video duration');
-      }
+      const length = await fetchVideoLength(tikTokUrl);
+      if (length) updateRowField(rowId, 'videoLength', length);
     } catch (error) {
       console.error('Error getting video length:', error);
       alert('Error: ' + error.message);
@@ -198,82 +254,163 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
     }
   }
 
+  function patchRow(rowId: string, patch: Partial<RowData>) {
+    setRows(prevRows => prevRows.map(row => (row.id === rowId ? { ...row, ...patch } : row)));
+  }
+
+  // Put one Spotify result into a row, then its genres
+  async function applyTrack(rowId: string, songName: string, tracks: SearchResult[], index: number) {
+    const track = tracks[index];
+    const artistName = artistNames(track);
+    patchRow(rowId, {
+      artistName,
+      albumName: track.album.name,
+      spotifyId: track.id,
+      genres: '',
+      genreSource: undefined,
+      matches: tracks,
+      matchIndex: index,
+      fetchNote: undefined,
+      status: 'success'
+    });
+
+    const genres = await fetchArtistGenres(track.artists[0].id);
+    const past = genres ? null : await findPastGenres(songName, artistName);
+    setRows(prevRows =>
+      prevRows.map(row =>
+        // Skip if Next moved on to another result, or genres were typed in meanwhile
+        row.id === rowId && row.spotifyId === track.id && !row.genres
+          ? { ...row, genres: genres || past?.genres || '', genreSource: past?.source }
+          : row
+      )
+    );
+  }
+
+  // Look one row up on Spotify. Problems show on the row itself, so a group fetch never stops for them.
+  async function fetchRow(rowId: string, songName: string, artistHint = '') {
+    patchRow(rowId, { status: 'pending', fetchNote: 'Fetching...' });
+    try {
+      const response = await fetch('/api/admin/spotify-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: `${songName} ${artistHint}`.trim() })
+      });
+      if (!response.ok) throw new Error(`Search failed: ${response.status}`);
+
+      const tracks: SearchResult[] = (await response.json()).results || [];
+      if (tracks.length > 0) {
+        await applyTrack(rowId, songName, tracks, 0);
+        return;
+      }
+
+      // Clear any earlier match so its Spotify id isn't submitted with this song
+      patchRow(rowId, {
+        spotifyId: '',
+        matches: undefined,
+        matchIndex: undefined,
+        status: 'error',
+        fetchNote: 'Not found on Spotify. Fill this row in by hand.'
+      });
+      const artistName = artistHint || rows.find(r => r.id === rowId)?.artistName || '';
+      const past = await findPastGenres(songName, artistName);
+      if (past) {
+        setRows(prevRows =>
+          prevRows.map(row =>
+            row.id === rowId && !row.genres ? { ...row, genres: past.genres, genreSource: past.source } : row
+          )
+        );
+      }
+    } catch (error) {
+      console.error('Error fetching Spotify data:', error);
+      patchRow(rowId, { status: 'error', fetchNote: 'Spotify search failed. Press Fetch to try again.' });
+    }
+  }
+
   async function fetchSpotifyData(rowId: string, songName: string) {
     if (!songName.trim()) {
       alert('Please enter a song name first');
       return;
     }
+    await fetchRow(rowId, songName);
+  }
 
-    console.log('Fetching Spotify data for:', songName);
-
-    try {
-      // Search for tracks
-      const response = await fetch('/api/admin/spotify-search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: songName })
-      });
-
-      if (!response.ok) {
-        throw new Error(`Search failed: ${response.status}`);
-      }
-
-      const data = await response.json();
-      const tracks = data.results || [];
-
-      if (tracks.length > 0) {
-        setSearchResults(tracks);
-        setCurrentResultIndex(0);
-        
-        const track = tracks[0];
-
-        // Get artist genres
-        let genres = '';
-        try {
-          const artistResponse = await fetch('/api/admin/spotify-artist', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ artistId: track.artists[0].id })
-          });
-          
-          if (artistResponse.ok) {
-            const artistData = await artistResponse.json();
-            genres = artistData.genres?.join(', ') || '';
-            console.log('Genres found:', genres);
-          }
-        } catch (artistError) {
-          console.error('Failed to fetch artist data:', artistError);
-        }
-
-        // Update the row
-        const artistName = track.artists.map((a: any) => a.name).join(', ');
-        setRows(prevRows =>
-          prevRows.map(row =>
-            row.id === rowId
-              ? {
-                  ...row,
-                  artistName,
-                  albumName: track.album.name,
-                  spotifyId: track.id,
-                  genres: genres,
-                  genreSource: undefined,
-                  status: 'success'
-                }
-              : row
-          )
-        );
-        await fillPastGenresIfEmpty(rowId, songName, artistName, genres);
-
-        console.log('✅ Spotify data updated');
-      } else {
-        const row = rows.find(r => r.id === rowId);
-        await fillPastGenresIfEmpty(rowId, songName, row?.artistName || '', row?.genres || '');
-        alert('Song not found on Spotify');
-      }
-    } catch (error) {
-      console.error('Error fetching Spotify data:', error);
-      alert('Error: ' + error.message);
+  function toggleGroupPanel() {
+    if (group) {
+      setGroup(null);
+      return;
     }
+    // Carry the video over from the last row, so you can do one song and then the rest
+    const last = rows[rows.length - 1];
+    setGroup({
+      videoNumber: last.videoNumber,
+      tikTokVideoLink: last.tikTokVideoLink,
+      videoLength: last.videoLength,
+      yesOrNo: last.yesOrNo,
+      artist: '',
+      songs: ''
+    });
+  }
+
+  function updateGroup(field: keyof SongGroup, value: string) {
+    setGroup(prev => (prev ? { ...prev, [field]: value } : prev));
+  }
+
+  async function groupFetch() {
+    if (!group || groupProgress) return;
+    const songs = parseSongList(group.songs);
+    if (songs.length === 0) return;
+
+    const artist = group.artist.trim();
+    const link = group.tikTokVideoLink.trim();
+    const newRows: RowData[] = songs.map(songName => ({
+      ...createEmptyRow(),
+      videoNumber: group.videoNumber,
+      tikTokVideoLink: link,
+      videoLength: group.videoLength,
+      yesOrNo: group.yesOrNo,
+      songName,
+      artistName: artist,
+      fetchNote: 'Waiting...'
+    }));
+
+    // Rows go in straight away in the order typed, then fill in place.
+    // A last row with no song in it is replaced rather than left behind blank.
+    setRows(prevRows => {
+      const last = prevRows[prevRows.length - 1];
+      const lastIsSpare =
+        last && !last.songName.trim() && !last.artistName.trim() && !last.spotifyId &&
+        (!last.tikTokVideoLink.trim() || last.tikTokVideoLink.trim() === link);
+      return [...(lastIsSpare ? prevRows.slice(0, -1) : prevRows), ...newRows];
+    });
+    setGroup(null);
+    setGroupProgress({ done: 0, total: newRows.length });
+
+    // Same video, so its length only needs reading once
+    const lengthLookup =
+      link && !group.videoLength.trim()
+        ? fetchVideoLength(link)
+            .then(length => {
+              if (!length) return;
+              const ids = new Set(newRows.map(r => r.id));
+              setRows(prevRows =>
+                prevRows.map(row => (ids.has(row.id) && !row.videoLength ? { ...row, videoLength: length } : row))
+              );
+            })
+            .catch(error => console.error('Error getting video length:', error))
+        : null;
+
+    // Three at a time keeps it quick without hitting Spotify's rate limit
+    const queue = [...newRows];
+    await Promise.all(
+      [1, 2, 3].map(async () => {
+        for (let row = queue.shift(); row; row = queue.shift()) {
+          await fetchRow(row.id, row.songName, artist);
+          setGroupProgress(prev => (prev ? { ...prev, done: prev.done + 1 } : prev));
+        }
+      })
+    );
+    await lengthLookup;
+    setGroupProgress(null);
   }
 
   async function fetchArtistGenres(artistId: string): Promise<string> {
@@ -298,13 +435,19 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
   // or failing that the most common genres across past entries for the artist.
   async function findPastGenres(songName: string, artistName: string): Promise<{ genres: string; source: string } | null> {
     try {
+      // Keep the promise, so a group fetch downloads the list once rather than once per song
       if (!pastPerformances.current) {
-        const response = await fetch('https://timikeys.up.railway.app/api/v1/performances?page=1&limit=10000');
-        if (!response.ok) return null;
-        const data = await response.json();
-        pastPerformances.current = data.data?.data || [];
+        pastPerformances.current = fetch('https://timikeys.up.railway.app/api/v1/performances?page=1&limit=10000')
+          .then(async response => {
+            if (!response.ok) throw new Error(`Past entries failed: ${response.status}`);
+            return (await response.json()).data?.data || [];
+          })
+          .catch(error => {
+            pastPerformances.current = null; // let the next fetch try again
+            throw error;
+          });
       }
-      const past = pastPerformances.current!;
+      const past = await pastPerformances.current;
       const genresOf = (p: PastPerformance) =>
         [p.mainGenre, p.subGenre, ...(p.otherGenres || [])].map(g => (g || '').trim()).filter(Boolean);
       const artists = splitArtists(artistName);
@@ -336,49 +479,13 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
     }
   }
 
-  async function fillPastGenresIfEmpty(rowId: string, songName: string, artistName: string, spotifyGenres: string) {
-    if (spotifyGenres) return;
-    const match = await findPastGenres(songName, artistName);
-    if (!match) return;
-    setRows(prevRows =>
-      prevRows.map(row =>
-        row.id === rowId && !row.genres ? { ...row, genres: match.genres, genreSource: match.source } : row
-      )
-    );
-  }
-
   function cycleSpotifyResults(rowId: string) {
-    if (searchResults.length === 0) {
-      alert('No search results. Click "🎵 Fetch" first.');
+    const row = rows.find(r => r.id === rowId);
+    if (!row?.matches?.length) {
+      alert('No search results for this row. Click "🎵 Fetch" first.');
       return;
     }
-
-    const nextIndex = (currentResultIndex + 1) % searchResults.length;
-    setCurrentResultIndex(nextIndex);
-    
-    const track = searchResults[nextIndex];
-    
-    // Get genres for the new track
-    fetchArtistGenres(track.artists[0].id).then(genres => {
-      const artistName = track.artists.map((a: any) => a.name).join(', ');
-      setRows(prevRows =>
-        prevRows.map(row =>
-          row.id === rowId
-            ? {
-                ...row,
-                artistName,
-                albumName: track.album.name,
-                spotifyId: track.id,
-                genres: genres,
-                genreSource: undefined
-              }
-            : row
-        )
-      );
-      fillPastGenresIfEmpty(rowId, rows.find(r => r.id === rowId)?.songName || '', artistName, genres);
-    });
-
-    console.log(`Showing result ${nextIndex + 1} of ${searchResults.length}: ${track.name}`);
+    applyTrack(rowId, row.songName, row.matches, ((row.matchIndex || 0) + 1) % row.matches.length);
   }
 
   function updateRowField(rowId: string, field: string, value: string) {
@@ -409,6 +516,10 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
       albumName: '',
       spotifyId: '',
       genres: '',
+      genreSource: undefined,
+      matches: undefined,
+      matchIndex: undefined,
+      fetchNote: undefined,
       status: 'pending'
     };
 
@@ -630,8 +741,6 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
       // Clear the form if all submissions were successful
       if (results.failed === 0) {
         setRows([createEmptyRow()]);
-        setSearchResults([]);
-        setCurrentResultIndex(0);
         console.log('🧹 Form cleared after successful submission');
       }
 
@@ -659,6 +768,8 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
       </div>
     );
   }
+
+  const groupSongs = group ? parseSongList(group.songs) : [];
 
   return (
     <div style={{
@@ -856,15 +967,34 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
             ➕ Add Row
           </button>
           <button
-            onClick={submitAllRows}
-            disabled={processing}
+            onClick={toggleGroupPanel}
+            disabled={processing || !!groupProgress}
+            aria-expanded={!!group}
+            aria-controls="group-fetch-panel"
             style={{
               padding: '12px 24px',
-              background: processing ? '#6c757d' : '#28a745',
+              background: group ? '#e8ebfb' : 'white',
+              color: '#4c5fc4',
+              border: '1px solid #667eea',
+              borderRadius: '8px',
+              cursor: processing || groupProgress ? 'not-allowed' : 'pointer',
+              fontWeight: '600'
+            }}
+          >
+            {groupProgress
+              ? `⏳ Fetching, ${groupProgress.done} of ${groupProgress.total} done`
+              : `🎶 Insert Multiple Songs ${group ? '▴' : '▾'}`}
+          </button>
+          <button
+            onClick={submitAllRows}
+            disabled={processing || !!groupProgress}
+            style={{
+              padding: '12px 24px',
+              background: processing || groupProgress ? '#6c757d' : '#28a745',
               color: 'white',
               border: 'none',
               borderRadius: '8px',
-              cursor: processing ? 'not-allowed' : 'pointer',
+              cursor: processing || groupProgress ? 'not-allowed' : 'pointer',
               fontWeight: '600',
               fontSize: '16px'
             }}
@@ -872,6 +1002,124 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
             {processing ? '⏳ Processing...' : '🚀 Submit All Songs'}
           </button>
         </div>
+
+        {/* Insert multiple songs from one video */}
+        {group && (
+          <form
+            id="group-fetch-panel"
+            onSubmit={(e) => { e.preventDefault(); groupFetch(); }}
+            style={{
+              marginBottom: '25px',
+              padding: '20px',
+              background: '#f4f5fd',
+              border: '1px solid #cfd6f6',
+              borderRadius: '8px'
+            }}
+          >
+            <div style={{ display: 'flex', gap: '15px', flexWrap: 'wrap', marginBottom: '15px' }}>
+              <label style={{ ...groupLabelStyle, flex: '0 1 90px' }}>
+                Video #
+                <input
+                  type="number"
+                  value={group.videoNumber}
+                  onChange={(e) => updateGroup('videoNumber', e.target.value)}
+                  style={{ ...groupFieldStyle, marginTop: '6px' }}
+                />
+              </label>
+              <label style={{ ...groupLabelStyle, flex: '3 1 240px' }}>
+                TikTok link
+                <input
+                  type="text"
+                  value={group.tikTokVideoLink}
+                  onChange={(e) => updateGroup('tikTokVideoLink', e.target.value)}
+                  placeholder="https://tiktok.com/..."
+                  style={{ ...groupFieldStyle, marginTop: '6px' }}
+                />
+              </label>
+              <label style={{ ...groupLabelStyle, flex: '2 1 200px' }}>
+                Artist, if they&apos;re all by the same one
+                <input
+                  type="text"
+                  value={group.artist}
+                  onChange={(e) => updateGroup('artist', e.target.value)}
+                  placeholder="Optional, e.g. MF DOOM"
+                  style={{ ...groupFieldStyle, marginTop: '6px' }}
+                />
+              </label>
+              <label style={{ ...groupLabelStyle, flex: '0 1 100px' }}>
+                Length
+                <input
+                  type="text"
+                  value={group.videoLength}
+                  onChange={(e) => updateGroup('videoLength', e.target.value)}
+                  placeholder="From link"
+                  style={{ ...groupFieldStyle, marginTop: '6px' }}
+                />
+              </label>
+              <label style={{ ...groupLabelStyle, flex: '0 1 90px' }}>
+                Mashup?
+                <select
+                  value={group.yesOrNo}
+                  onChange={(e) => updateGroup('yesOrNo', e.target.value)}
+                  style={{ ...groupFieldStyle, marginTop: '6px' }}
+                >
+                  <option value="no">No</option>
+                  <option value="yes">Yes</option>
+                </select>
+              </label>
+            </div>
+
+            <label style={groupLabelStyle}>
+              Songs, in order
+              <textarea
+                value={group.songs}
+                onChange={(e) => updateGroup('songs', e.target.value)}
+                placeholder="Doomsday, Rhymes Like Dimes, Accordion"
+                rows={4}
+                autoFocus
+                style={{ ...groupFieldStyle, marginTop: '6px', resize: 'vertical', fontFamily: 'inherit', fontSize: '15px', lineHeight: 1.5 }}
+              />
+            </label>
+            <div style={{ fontSize: '13px', color: '#5a6473', marginTop: '6px' }}>
+              Separate songs with commas, or put one on each line if a title has a comma in it.
+            </div>
+
+            {groupSongs.length > 0 && (
+              <ol style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', listStyle: 'none', padding: 0, margin: '12px 0 0' }}>
+                {groupSongs.map((song, i) => (
+                  <li key={i} style={{ padding: '4px 10px', background: 'white', border: '1px solid #cfd6f6', borderRadius: '4px', fontSize: '13px', color: '#2c3e50' }}>
+                    <span style={{ color: '#5a6473', marginRight: '6px' }}>{i + 1}</span>{song}
+                  </li>
+                ))}
+              </ol>
+            )}
+
+            <div style={{ display: 'flex', gap: '10px', marginTop: '16px' }}>
+              <button
+                type="submit"
+                disabled={groupSongs.length === 0}
+                style={{
+                  padding: '10px 20px',
+                  background: groupSongs.length ? '#4c5fc4' : '#6c757d',
+                  color: 'white',
+                  border: 'none',
+                  borderRadius: '8px',
+                  fontWeight: '600',
+                  cursor: groupSongs.length ? 'pointer' : 'not-allowed'
+                }}
+              >
+                🎵 Group Fetch{groupSongs.length ? ` ${groupSongs.length} ${groupSongs.length === 1 ? 'song' : 'songs'}` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setGroup(null)}
+                style={{ padding: '10px 20px', background: 'transparent', color: '#4c5fc4', border: 'none', fontWeight: '600', cursor: 'pointer' }}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
 
         {/* COMMENTED OUT TESTING BUTTONS */}
         {/*
@@ -960,6 +1208,7 @@ export function AdminDashboard({ onLogout }: AdminDashboardProps) {
                         borderRadius: '4px'
                       }}
                     />
+                    <MatchNote row={row} />
                   </td>
                   <td style={{ padding: '12px' }}>
                     <input
