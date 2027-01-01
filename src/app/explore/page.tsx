@@ -6,7 +6,7 @@ import Link from 'next/link';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Play, Pause, SkipBack, SkipForward } from 'lucide-react';
 import SocialMediaIcons from '../../components/SocialMediaIcons';
-import { SPOTIFY_CONFIG } from '../../lib/spotify-config';
+import { splitArtistCredit } from '../../lib/artist-credits';
 import { slugify } from '../../lib/slugify';
 import UnifiedMenu from '../../components/UnifiedMenu';
 import { trackSong } from '../../lib/track-song';
@@ -86,7 +86,6 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
     albums: new Set(),
     genres: new Set()
   });
-  const [spotifyToken, setSpotifyToken] = useState<string | null>(null);
   const [videoMashupMap, setVideoMashupMap] = useState<Map<number, Performance[]>>(new Map());
 
   const searchParams = useSearchParams();
@@ -313,63 +312,14 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
     return () => clearInterval(interval);
   }, [autocompleteOptions]);
 
-  const getSpotifyToken = async () => {
-    try {
-      const response = await fetch('https://accounts.spotify.com/api/token', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Authorization': `Basic ${btoa(`${SPOTIFY_CONFIG.CLIENT_ID}:${SPOTIFY_CONFIG.CLIENT_SECRET}`)}`
-        },
-        body: 'grant_type=client_credentials'
-      });
-      const data = await response.json();
-      setSpotifyToken(data.access_token);
-      return data.access_token;
-    } catch (error) {
-      console.error('Failed to get Spotify token:', error);
-      return null;
-    }
-  };
-
-  const getAlbumTrackOrder = async (albumId: string, token: string) => {
-    try {
-      const response = await fetch(`https://api.spotify.com/v1/albums/${albumId}/tracks`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const data = await response.json();
-      const trackOrder: {[key: string]: number} = {};
-      data.items?.forEach((track: any, index: number) => {
-        trackOrder[track.id as string] = index + 1;
-      });
-      return trackOrder;
-    } catch (error) {
-      console.error('Failed to get album track order:', error);
-      return {};
-    }
-  };
-
   const fetchAlbumCover = async (albumName: string, artistName: string) => {
     try {
-      const token = spotifyToken || await getSpotifyToken();
-      if (!token) return;
-
-      const response = await fetch(
-        `https://api.spotify.com/v1/search?q=album:${encodeURIComponent(albumName)}%20artist:${encodeURIComponent(artistName)}&type=album&limit=1`, {
-          headers: { 'Authorization': `Bearer ${token}` }
-        }
-      );
-      const data = await response.json();
-      if (data.albums?.items?.[0]) {
-        const album = data.albums.items[0];
-        if (album.images?.[0]?.url) {
-          setAlbumCoverUrl(album.images[0].url);
-        }
-        // FIX: Properly get the Spotify URL
-        if (album.external_urls?.spotify) {
-          setSpotifyAlbumUrl(album.external_urls.spotify);
-        }
-      }
+      const params = new URLSearchParams({ album: albumName, artist: artistName });
+      const response = await fetch(`/api/spotify/album?${params}`);
+      if (!response.ok) return;
+      const { coverUrl, spotifyUrl } = await response.json();
+      if (coverUrl) setAlbumCoverUrl(coverUrl);
+      if (spotifyUrl) setSpotifyAlbumUrl(spotifyUrl);
     } catch (error) {
       console.error('Failed to fetch album cover:', error);
     }
@@ -390,17 +340,11 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
     
     if (albumSongs.length > 3) {
       try {
-        const token = spotifyToken || await getSpotifyToken();
-        if (token && albumSongs.length > 0 && albumSongs[0].spotifyId) {
-          const albumResponse = await fetch(`https://api.spotify.com/v1/tracks/${albumSongs[0].spotifyId}`, {
-            headers: { 'Authorization': `Bearer ${token}` }
-          });
-          const trackData = await albumResponse.json();
-          const albumId = trackData.album?.id;
-
-          if (albumId) {
-            const trackOrder = await getAlbumTrackOrder(albumId, token);
-            albumSongs.sort((a, b) => (trackOrder[a.spotifyId] || 999) - (trackOrder[b.spotifyId] || 999));
+        if (albumSongs[0].spotifyId) {
+          const response = await fetch(`/api/spotify/track-order?trackId=${encodeURIComponent(albumSongs[0].spotifyId)}`);
+          if (response.ok) {
+            const { order }: { order: Record<string, number> } = await response.json();
+            albumSongs.sort((a, b) => (order[a.spotifyId] || 999) - (order[b.spotifyId] || 999));
             const otherSongs = processed.filter(p => !p.albumName?.toLowerCase().includes(albumName));
             processed = [...albumSongs, ...otherSongs];
           }
@@ -408,7 +352,7 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
       } catch (error) {
         console.error('Failed to sort by album order:', error);
       }
-      await fetchAlbumCover(albumSongs[0].albumName, albumSongs[0].artistName.split(',')[0].trim());
+      await fetchAlbumCover(albumSongs[0].albumName, splitArtistCredit(albumSongs[0].artistName)[0] ?? '');
     } else {
       const songGroups = new Map<string, Performance[]>();
       processed.forEach(perf => {
@@ -854,7 +798,7 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
                     </div>
                     <div style={{ color: 'rgba(255, 255, 255, 0.65)', fontSize: '14px' }}>
                       <Link
-                        href={`/explore/artist/${slugify(result.artistName.split(',')[0].trim())}`}
+                        href={`/explore/artist/${slugify(splitArtistCredit(result.artistName)[0] ?? '')}`}
                         onClick={(e) => e.stopPropagation()}
                         style={{ color: 'inherit', textDecoration: 'none' }}
                         onMouseEnter={(e) => { e.currentTarget.style.textDecoration = 'underline'; }}
