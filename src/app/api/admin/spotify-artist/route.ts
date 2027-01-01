@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 
 const SPOTIFY_CONFIG = {
-  CLIENT_ID: '1701217b4ef341168d3ac65f11d0f404',
-  CLIENT_SECRET: '8f05e06379fc407983b1a262a85d0d32'
+  CLIENT_ID: process.env.SPOTIFY_ADMIN_CLIENT_ID || '1701217b4ef341168d3ac65f11d0f404',
+  CLIENT_SECRET: process.env.SPOTIFY_ADMIN_CLIENT_SECRET || '8f05e06379fc407983b1a262a85d0d32'
 };
 
 let cachedToken: string | null = null;
