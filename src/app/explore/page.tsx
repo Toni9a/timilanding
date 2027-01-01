@@ -9,6 +9,7 @@ import SocialMediaIcons from '../../components/SocialMediaIcons';
 import { SPOTIFY_CONFIG } from '../../lib/spotify-config';
 import { slugify } from '../../lib/slugify';
 import UnifiedMenu from '../../components/UnifiedMenu';
+import { trackSong } from '../../lib/track-song';
 
 interface Genre {
   genre: string;
@@ -97,6 +98,7 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
   const [mashupSongs, setMashupSongs] = useState<Performance[]>([]);
   const [animatedSongIndex, setAnimatedSongIndex] = useState(0);
   const audioRef = useRef<HTMLAudioElement>(null);
+  const uncountedPlayRef = useRef<Performance | null>(null);
   
   const searchInputRef = useRef<HTMLInputElement>(null);
   const API_BASE = 'https://timikeys.up.railway.app';
@@ -532,6 +534,7 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
     if (playerTracksIndex === -1) return;
     
     setCurrentTrackIndex(playerTracksIndex);
+    uncountedPlayRef.current = track;
     audioRef.current.src = track.audioUrl;
     audioRef.current.play();
     setIsPlaying(true);
@@ -541,6 +544,13 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
       setMashupSongs([track, ...siblings.filter(s => s.id !== track.id)]);
       setAnimatedSongIndex(0);
     }
+  };
+
+  // `playing` also fires on resume and after buffering, so count each started song once
+  const handlePlaying = () => {
+    if (!uncountedPlayRef.current) return;
+    trackSong('song_play', uncountedPlayRef.current);
+    uncountedPlayRef.current = null;
   };
 
   const togglePlayPause = () => {
@@ -816,7 +826,10 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
                   transition={{ delay: Math.min(index * 0.05, 0.5) }}
                   onClick={() => {
                     if (audioOnly && result.audioUrl) playTrack(index);
-                    else window.open(result.tiktokVideoLink, '_blank');
+                    else {
+                      trackSong('song_video_open', result);
+                      window.open(result.tiktokVideoLink, '_blank');
+                    }
                   }}
                   style={{
                     marginBottom: '12px', padding: '16px',
@@ -996,7 +1009,7 @@ export function ExploreContent({ initialQuery }: ExploreContentProps = {}) {
         </motion.div>
       )}
 
-      <audio ref={audioRef} onEnded={skipForward} onError={() => { console.error('Audio playback error'); setIsPlaying(false); }} />
+      <audio ref={audioRef} onPlaying={handlePlaying} onEnded={skipForward} onError={() => { console.error('Audio playback error'); setIsPlaying(false); }} />
     </div>
   );
 }

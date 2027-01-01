@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from 'next'
 import Script from 'next/script'
+import { Analytics } from '@vercel/analytics/next'
 import './globals.css'
 
 // Public by design (it ships in the page), so no env var needed
@@ -57,6 +58,7 @@ export default function RootLayout({
           </>
         )}
         {children}
+        <Analytics />
       </body>
     </html>
   )
