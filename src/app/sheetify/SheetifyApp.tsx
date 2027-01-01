@@ -146,11 +146,12 @@ export default function SheetifyApp() {
     if (!requestEmail) return;
     setRequestStatus('sending');
     try {
-      await fetch('/api/sheetify/request-access', {
+      const res = await fetch('/api/sheetify/request-access', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: requestEmail }),
       });
+      if (!res.ok) throw new Error(`Request failed (${res.status})`);
       setRequestStatus('sent');
       setRequestEmail('');
     } catch {
@@ -300,7 +301,7 @@ export default function SheetifyApp() {
                     </form>
                   )}
                   {requestStatus === 'error' && (
-                    <p style={{ fontFamily: "'Playfair Display', serif", color: '#b91c1c', fontSize: '12px', marginTop: '8px', fontStyle: 'italic' }}>Something went wrong. Try again.</p>
+                    <p style={{ fontFamily: "'Playfair Display', serif", color: '#b91c1c', fontSize: '12px', marginTop: '8px', fontStyle: 'italic' }}>Your request didn&apos;t go through. Please try again.</p>
                   )}
                 </div>
               </div>

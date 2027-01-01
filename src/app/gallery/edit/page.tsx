@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import { shrinkPicture } from '@/lib/shrink-picture';
 
 interface Photo {
   src: string;
@@ -19,6 +20,7 @@ export default function GalleryEdit() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [problem, setProblem] = useState('');
   const [filter, setFilter] = useState<'all' | 'visible' | 'hidden'>('all');
   const [current, setCurrent] = useState(0);
   const [mode, setMode] = useState<'vote' | 'list'>('vote');
@@ -32,9 +34,11 @@ export default function GalleryEdit() {
 
   useEffect(() => {
     if (!isAuthenticated) return;
-    fetch('/api/gallery').then(r => r.json()).then((data: Photo[]) => {
-      setPhotos(data.map(p => ({ ...p, votes: p.votes ?? 0 })));
-    });
+    fetch('/api/gallery?edit')
+      .then(r => { if (!r.ok) throw new Error(); return r.json(); })
+      // After logging in again, keep the changes that are still on the page.
+      .then((data: Photo[]) => setPhotos(now => now.length ? now : data.map(p => ({ ...p, votes: p.votes ?? 0 }))))
+      .catch(() => setProblem('The gallery could not be loaded. Reload the page to try again.'));
   }, [isAuthenticated]);
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -55,14 +59,25 @@ export default function GalleryEdit() {
 
   const save = async () => {
     setSaving(true);
+    setProblem('');
     const sorted = [...photos].sort((a, b) => (b.votes ?? 0) - (a.votes ?? 0));
-    await fetch('/api/gallery', {
+    const res = await fetch('/api/gallery', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(sorted),
-    });
-    setPhotos(sorted);
+    }).catch(() => null);
     setSaving(false);
+    if (!res?.ok) {
+      if (res?.status === 401) {
+        setAuthError('Your login has expired. Log in again, then press Save & Sort. Your changes are kept.');
+        setPassword('');
+        setIsAuthenticated(false);
+      } else {
+        setProblem('Your changes were not saved. They are still on this page, so try again.');
+      }
+      return;
+    }
+    setPhotos(sorted);
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
   };
@@ -96,15 +111,29 @@ export default function GalleryEdit() {
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    const input = e.target;
     setUploading(true);
-    const formData = new FormData();
-    for (const file of Array.from(files)) {
-      formData.append('files', file);
+    setProblem('');
+    const failed: string[] = [];
+    // One at a time: each upload adds to the saved list, so two at once could lose one.
+    for (const original of Array.from(files)) {
+      try {
+        const { file, w, h } = await shrinkPicture(original);
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('w', String(w));
+        formData.append('h', String(h));
+        const res = await fetch('/api/gallery/upload', { method: 'POST', body: formData });
+        if (!res.ok) throw new Error(`Upload failed (${res.status})`);
+        const { photo: added } = await res.json() as { photo: Photo };
+        setPhotos(now => [...now, added]);
+      } catch {
+        failed.push(original.name);
+      }
     }
-    await fetch('/api/gallery/upload', { method: 'POST', body: formData });
-    const data = await fetch('/api/gallery').then(r => r.json());
-    setPhotos(data.map((p: Photo) => ({ ...p, votes: p.votes ?? 0 })));
+    input.value = '';
     setUploading(false);
+    if (failed.length) setProblem(`Not uploaded: ${failed.join(', ')}. Use JPEG or PNG photos, or try again.`);
   };
 
   const filtered = photos
@@ -483,18 +512,22 @@ export default function GalleryEdit() {
               accept="image/*"
               multiple
               onChange={handleUpload}
-              disabled={uploading}
+              disabled={uploading || saving || !photos.length}
               style={{ display: 'none' }}
             />
           </label>
           <button
             className={`save-btn ${saved ? 'saved' : ''}`}
             onClick={save}
-            disabled={saving}
+            disabled={saving || uploading || !photos.length}
           >
             {saving ? 'Saving...' : saved ? 'Saved!' : 'Save & Sort'}
           </button>
         </div>
+
+        {problem && (
+          <p role="alert" style={{ color: '#f85149', fontSize: '14px', marginBottom: '20px' }}>{problem}</p>
+        )}
 
         {mode === 'vote' && photo && (
           <div className="vote-card">
